@@ -34,5 +34,13 @@
     "deepseek-harness",
     "conversation",
     "web-ui"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gua-zi-ke/dsh-qa-split.git"
+  },
+  "homepage": "https://github.com/gua-zi-ke/dsh-qa-split#readme",
+  "bugs": {
+    "url": "https://github.com/gua-zi-ke/dsh-qa-split/issues"
+  }
 }
