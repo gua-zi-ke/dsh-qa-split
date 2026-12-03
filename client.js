@@ -31,8 +31,12 @@ window.__ModuleLoader__.load({
     var NS = 'qa-split';
     var STORAGE_KEY = 'dsh.qa-split/v1';
     var FLOW_ANCHOR = '[data-slot="conversation.chat.flow"]';
-    /** Flow kinds authored by the person, shown in the question track. */
-    var QUESTION_KINDS = { user: true, steering: true };
+    /**
+     * Flow kinds shown in the question track. A steering message is an
+     * interjection sent while the answer was running: it belongs to the answer
+     * track so the turn keeps one prompt and folds as a whole.
+     */
+    var QUESTION_KINDS = { user: true };
     var DEFAULT_RATIO = 0.38;
     var MIN_RATIO = 0.18;
     var MAX_RATIO = 0.82;
@@ -54,6 +58,7 @@ window.__ModuleLoader__.load({
         'settings.fold.title': '折叠旧回答',
         'settings.fold.desc': '已完成且不是最新一轮的回答会收起，只保留该轮的过程摘要行；点开摘要行即可恢复。',
         'divider.label': '拖动调整问答两栏宽度',
+        'reveal.label': '展开或收起这一回合',
       },
       en: {
         'nav.label': 'Q&A split',
@@ -66,6 +71,7 @@ window.__ModuleLoader__.load({
         'settings.fold.title': 'Fold older answers',
         'settings.fold.desc': 'A finished turn that is not the latest keeps only its process summary row; open that row to read the answer again.',
         'divider.label': 'Drag to resize the question and answer columns',
+        'reveal.label': 'Expand or collapse this turn',
       },
     };
 
@@ -83,10 +89,9 @@ window.__ModuleLoader__.load({
       // display:contents wrapper with any name still yields grid items; a
       // non-item row ignores the declaration.
       '[data-chat-flow][data-qa-split] [data-chat-flow-kind="user"],',
-      '[data-chat-flow][data-qa-split] [data-chat-flow-kind="steering"],',
-      '[data-chat-flow][data-qa-split] [data-submission-echo],',
-      '[data-chat-flow][data-qa-split] [data-pending-steering]{grid-column:1!important;}',
-      '[data-chat-flow][data-qa-split] [data-chat-turn]:not([data-chat-flow-kind="user"]):not([data-chat-flow-kind="steering"])',
+      '[data-chat-flow][data-qa-split] [data-submission-echo]{grid-column:1!important;}',
+      '[data-chat-flow][data-qa-split] [data-chat-turn]:not([data-chat-flow-kind="user"]),',
+      '[data-chat-flow][data-qa-split] [data-pending-steering]',
       '{grid-column:2!important;}',
       // Anything under the column that is not a turn row (history control, hints, status).
       '[data-chat-flow][data-qa-split]>:not([data-qa-layer]):not([data-chat-turn])',
@@ -107,6 +112,10 @@ window.__ModuleLoader__.load({
       'background:var(--dsw-alias-border-l4);}',
       '[data-chat-flow][data-qa-dragging] [data-qa-frame]:after{',
       'background:var(--dsw-alias-brand-primary);width:2px;margin-left:-0.5px;}',
+      '[data-qa-reveal]{position:absolute;z-index:1;pointer-events:auto;padding:0;',
+      'border:0;border-radius:8px;background:transparent;cursor:pointer;}',
+      '[data-qa-reveal]:hover{background:color-mix(in oklab,var(--dsw-alias-brand-primary) 8%,transparent);}',
+      '[data-qa-reveal]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);}',
       '[data-qa-frame][data-qa-tone="b"]{border-color:color-mix(in oklab,var(--dsw-alias-brand-primary) 55%,transparent);}',
       '[data-qa-frame][data-qa-tone="a"]{border-color:color-mix(in oklab,var(--dsw-alias-brand-primary) 80%,transparent);}',
       // A transparent drag strip over the column gap, with one grip pill; the
@@ -312,18 +321,26 @@ window.__ModuleLoader__.load({
       return map;
     }
 
-    /** Whether that summary row is closed, so its turn reads as a summary line. */
-    function summaryCollapsed(summary) {
-      if (summary.hasAttribute('data-open')) return false;
-      if (summary.getAttribute('aria-expanded') === 'true') return false;
-      // A grouped turn's disclosure lives on its header button; a flat process
-      // row may instead mark itself or a child as open.
-      var header = summary.querySelector('button[aria-expanded]');
-      if (header !== null) return header.getAttribute('aria-expanded') !== 'true';
-      return summary.querySelector('[data-open], [aria-expanded="true"]') === null;
+    /**
+     * Disclosure state of a turn's summary row.
+     * - `open` / `closed`: the product owns a working toggle; the answer follows it.
+     * - `static`: the row is a plain "已用 X" label the product will not collapse
+     *   (no process content), so the plugin needs its own reveal control.
+     * - `unknown`: no summary row was found; leave the turn alone.
+     */
+    function summaryState(summary) {
+      var button = summary.querySelector('button');
+      if (button !== null) {
+        if (button.disabled) return 'static';
+        var expanded = button.getAttribute('aria-expanded');
+        if (expanded === null) return 'static';
+        return expanded === 'true' ? 'open' : 'closed';
+      }
+      if (summary.hasAttribute('data-open') || summary.getAttribute('aria-expanded') === 'true') return 'static';
+      return 'closed';
     }
 
-    function createController(store) {
+    function createController(store, t) {
       var flow = null;
       var layer = null;
       var observer = null;
@@ -334,6 +351,10 @@ window.__ModuleLoader__.load({
       var placed = new Set();
       var marked = new Set();
       var ourHidden = new Set();
+      /** Static-summary turns and the row that toggles them. */
+      var staticRows = new Map();
+      /** Turns the reader reopened through that toggle. */
+      var revealedTurns = new Set();
       var frames = new Map();
       var geometryListeners = new Set();
       var enabled = false;
@@ -389,44 +410,92 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * Hide the final answer of a finished turn that is not the latest one, but
-       * only while that turn's own summary row is closed: the flat process row or
-       * the process-group header. Opening the summary re-runs this pass and brings
-       * the answer back; a turn without a readable summary is left alone.
+       * Fold a finished, non-latest turn down to its own summary row: every row
+       * of that turn except the prompt and the summary is hidden, so a long turn
+       * reads as one line. Opening the product's summary restores it; a turn whose
+       * summary is a static duration label uses the plugin's own reveal control;
+       * a turn with no readable summary is left alone.
        */
       function foldPass() {
-        if (!store.get().fold) {
-          restoreHidden();
-          return;
-        }
         var rows = flowRows(flow);
         var latest = null;
         for (var index = 0; index < rows.length; index += 1) {
           if (rows[index].getAttribute('data-chat-flow-kind') !== 'assistant-step') continue;
-          var turn = turnOf(rows[index]);
-          if (turn !== null && (latest === null || turn > latest)) latest = turn;
+          var head = turnOf(rows[index]);
+          if (head !== null && (latest === null || head > latest)) latest = head;
         }
-        if (latest === null) return;
+        staticRows = new Map();
+        if (!store.get().fold || latest === null) {
+          restoreHidden();
+          return;
+        }
         var summaries = summaryRows(rows);
         for (var i = 0; i < rows.length; i += 1) {
           var row = rows[i];
-          if (row.getAttribute('data-chat-flow-kind') !== 'assistant-step') continue;
-          var rowTurn = turnOf(row);
-          if (rowTurn === null) continue;
-          var summary = summaries.get(rowTurn);
-          var shouldHide = rowTurn < latest && summary !== undefined && summaryCollapsed(summary);
-          var hidden = row.hasAttribute('hidden');
-          if (shouldHide && !hidden) {
+          var turn = turnOf(row);
+          if (turn === null || turn >= latest || row.hasAttribute('data-submission-echo')
+            || row.hasAttribute('data-pending-steering') || QUESTION_KINDS[row.getAttribute('data-chat-flow-kind')] === true) {
+            reveal(row);
+            continue;
+          }
+          var summary = summaries.get(turn);
+          if (summary === undefined) {
+            reveal(row);
+            continue;
+          }
+          var state = summaryState(summary);
+          if (state === 'static') staticRows.set(turn, summary);
+          if (row === summary || state === 'open' || revealedTurns.has(turn)) {
+            reveal(row);
+            continue;
+          }
+          if (!row.hasAttribute('hidden')) {
             row.setAttribute('hidden', 'until-found');
             ourHidden.add(row);
-          } else if (!shouldHide && hidden && ourHidden.has(row)) {
-            row.removeAttribute('hidden');
-            ourHidden.delete(row);
           }
         }
+        ourHidden.forEach(function (el) {
+          if (!el.isConnected) ourHidden.delete(el);
+        });
       }
 
-      function paintFrames(blocks) {
+      /** Restore a row this plugin hid, leaving the product's own state alone. */
+      function reveal(row) {
+        if (!ourHidden.has(row)) return;
+        if (row.getAttribute('hidden') === 'until-found') row.removeAttribute('hidden');
+        ourHidden.delete(row);
+      }
+
+      /**
+       * A transparent hit area over a static summary row: the product renders it
+       * as a disabled button, so the plugin makes that line toggle the turn.
+       */
+      function positionReveal(frame, turn, summary, flowRect, t) {
+        var hot = frame.querySelector('[data-qa-reveal]');
+        if (summary === undefined) {
+          if (hot !== null) hot.remove();
+          return;
+        }
+        if (hot === null) {
+          hot = document.createElement('button');
+          hot.type = 'button';
+          hot.setAttribute('data-qa-reveal', '');
+          hot.setAttribute('aria-label', t('reveal.label'));
+          hot.addEventListener('click', function () {
+            if (revealedTurns.has(turn)) revealedTurns.delete(turn);
+            else revealedTurns.add(turn);
+            schedule();
+          });
+          frame.appendChild(hot);
+        }
+        var rect = summary.getBoundingClientRect();
+        hot.style.left = (rect.left - flowRect.left + FRAME_PAD - 4) + 'px';
+        hot.style.top = (rect.top - flowRect.top + FRAME_PAD - 2) + 'px';
+        hot.style.width = (rect.width + 8) + 'px';
+        hot.style.height = (rect.height + 4) + 'px';
+      }
+
+      function paintFrames(blocks, t) {
         var flowRect = flow.getBoundingClientRect();
         // A turn can be split into several blocks by a row that carries no turn
         // (a local echo, a status line); it still owns exactly one frame.
@@ -480,6 +549,7 @@ window.__ModuleLoader__.load({
           frame.style.width = 'calc(100% + ' + FRAME_PAD * 2 + 'px)';
           frame.style.top = box.top - FRAME_PAD + 'px';
           frame.style.height = box.bottom - box.top + FRAME_PAD * 2 + 'px';
+          positionReveal(frame, box.turn, staticRows.get(box.turn), flowRect, t);
         });
         frames.forEach(function (frame, turn) {
           if (live.has(turn)) return;
@@ -534,10 +604,11 @@ window.__ModuleLoader__.load({
         var gapTurns = new Set();
         blocks.forEach(function (block, index) {
           if (block.turn === null) {
-            var echoed = block.rows[0].el.hasAttribute('data-submission-echo')
-              || block.rows[0].el.hasAttribute('data-pending-steering');
+            var echo = block.rows[0].el.hasAttribute('data-submission-echo');
+            var steering = block.rows[0].el.hasAttribute('data-pending-steering');
+            var column = echo ? '1' : steering ? '2' : '1 / -1';
             block.rows.forEach(function (entry) {
-              place(entry.el, row, echoed ? '1' : '1 / -1');
+              place(entry.el, row, column);
             });
             row += 1;
             return;
@@ -560,16 +631,28 @@ window.__ModuleLoader__.load({
             if (questionHead !== null) place(questionHead, row, '1', span);
             row += span;
           } else {
-            // Several prompts in one turn (steering): keep them stacked in order.
-            var placedAnswers = 0;
-            for (var qi = 0; qi < questions.length; qi += 1) {
-              place(questions[qi], row + qi, '1');
+            // Several prompts in one turn (a steering message): keep the document
+            // order, so an interjection sits exactly where it arrived. The first
+            // prompt still stretches beside the answers up to that point.
+            var firstQuestion = -1;
+            var secondQuestion = -1;
+            for (var ri = 0; ri < block.rows.length; ri += 1) {
+              var entry = block.rows[ri];
+              var isQuestion = QUESTION_KINDS[entry.kind] === true;
+              place(entry.el, row + ri, isQuestion ? '1' : '2');
+              if (isQuestion) {
+                if (firstQuestion < 0) firstQuestion = ri;
+                else if (secondQuestion < 0) secondQuestion = ri;
+              }
             }
-            for (var aj = 0; aj < answers.length; aj += 1) {
-              place(answers[aj], row + aj, '2');
-              placedAnswers += 1;
+            if (firstQuestion >= 0) {
+              var leadSpan = secondQuestion > firstQuestion ? secondQuestion - firstQuestion : 1;
+              place(block.rows[firstQuestion].el, row + firstQuestion, '1', leadSpan);
             }
-            row += Math.max(questions.length, placedAnswers, 1);
+            // The card's first row carries the gap between cards.
+            questionHead = block.rows.length > 0 ? block.rows[0].el : null;
+            answerHead = null;
+            row += Math.max(block.rows.length, 1);
           }
           if (index > 0 && !gapTurns.has(block.turn)) {
             gapTurns.add(block.turn);
@@ -593,7 +676,7 @@ window.__ModuleLoader__.load({
           if (!el.isConnected) placed.delete(el);
         });
 
-        paintFrames(blocks);
+        paintFrames(blocks, t);
         emitGeometry();
       }
 
@@ -679,6 +762,8 @@ window.__ModuleLoader__.load({
         resizer = null;
         restoreHidden();
         clearAll();
+        staticRows = new Map();
+        revealedTurns = new Set();
         frames.forEach(function (frame) {
           frame.remove();
         });
@@ -1048,7 +1133,7 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale'],
       apply: function (ctx) {
         var t = ctx.locale.bind(NS);
-        var controller = createController(store);
+        var controller = createController(store, t);
 
         ctx.effect(function () {
           return ctx.locale.register(NS, DICT);
