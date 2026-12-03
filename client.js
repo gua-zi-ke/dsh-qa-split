@@ -42,6 +42,8 @@ window.__ModuleLoader__.load({
     var MAX_RATIO = 0.82;
     /** Space above the first row of a turn, and the frame's own outward padding. */
     var TURN_GAP = 26;
+    /** Full re-layout cadence while text streams; the tail follows every frame. */
+    var FULL_PASS_MS = 120;
     var FRAME_PAD = 7;
     /** Below this transcript width the two tracks stop being readable. */
     var MIN_SPLIT_WIDTH = 480;
@@ -100,10 +102,11 @@ window.__ModuleLoader__.load({
       // Anything under the column that is not a turn row (history control, hints, status).
       COL + '>:not([data-qa-layer]):not([data-chat-turn])',
       '{grid-column:1/-1!important;}',
-      // Wide markdown tables break out against the scroll container; keep them
-      // inside the answer track instead of over the frame edge.
-      COL + ' [data-chat-flow-kind="assistant-step"]',
-      '{min-width:0;overflow-x:auto;}',
+      // Only an answer that actually carries a table becomes a scroll container:
+      // making every row one let a streaming reflow toggle a scrollbar and move
+      // the frame edge.
+      COL + ' [data-chat-flow-kind="assistant-step"]{min-width:0;}',
+      COL + ' [data-chat-flow-kind="assistant-step"]:has(table){overflow-x:auto;}',
       // Breathing room between turns.
       COL + ' [data-qa-turn-start]{margin-top:'+TURN_GAP+'px!important;}',
       // One frame per turn, alternating two stable accent tints.
@@ -350,8 +353,11 @@ window.__ModuleLoader__.load({
       var observer = null;
       var resizer = null;
       var rafId = 0;
-      var timerId = 0;
       var lastPass = 0;
+      /** A full pass is due (structure or disclosure changed). */
+      var needsFull = true;
+      /** Rows of the last turn, followed on every frame while an answer streams. */
+      var tail = null;
       /** When the column first showed content this plugin could not recognize. */
       var emptySince = 0;
       var placed = new Set();
@@ -475,10 +481,40 @@ window.__ModuleLoader__.load({
       }
 
       /**
+       * Layout box of `el` relative to the conversation column. Walking
+       * offsetParent ignores CSS transforms and scrolling, unlike
+       * getBoundingClientRect, which let a streaming row's motion move the frame.
+       * Returns undefined for an unrendered element, null when the walk misses
+       * the column.
+       */
+      function layoutBox(el, root) {
+        if (el.getClientRects().length === 0) return undefined;
+        var top = 0;
+        var node = el;
+        while (node !== null && node !== root) {
+          top += node.offsetTop;
+          node = node.offsetParent;
+        }
+        if (node !== root) return null;
+        return { top: top, bottom: top + el.offsetHeight };
+      }
+
+      /** Flow-relative box; falls back to rects for wrapped rows the walk misses. */
+      function boxInFlow(el, cache) {
+        var box = layoutBox(el, flow);
+        if (box !== undefined && box !== null) return box;
+        if (box === undefined) return null;
+        if (cache.rect === null) cache.rect = flow.getBoundingClientRect();
+        var rect = el.getBoundingClientRect();
+        if (rect.height <= 0 && rect.width <= 0) return null;
+        return { top: rect.top - cache.rect.top, bottom: rect.bottom - cache.rect.top };
+      }
+
+      /**
        * A transparent hit area over a static summary row: the product renders it
        * as a disabled button, so the plugin makes that line toggle the turn.
        */
-      function positionReveal(frame, turn, summary, flowRect, t) {
+      function positionReveal(frame, turn, summary, cache, t) {
         var hot = frame.querySelector('[data-qa-reveal]');
         if (summary === undefined) {
           if (hot !== null) hot.remove();
@@ -496,15 +532,33 @@ window.__ModuleLoader__.load({
           });
           frame.appendChild(hot);
         }
+        var box = boxInFlow(summary, cache);
+        if (box !== null) {
+          hot.style.top = (box.top + FRAME_PAD - 2) + 'px';
+          hot.style.height = (box.bottom - box.top + 4) + 'px';
+        }
+        if (cache.rect === null) cache.rect = flow.getBoundingClientRect();
         var rect = summary.getBoundingClientRect();
-        hot.style.left = (rect.left - flowRect.left + FRAME_PAD - 4) + 'px';
-        hot.style.top = (rect.top - flowRect.top + FRAME_PAD - 2) + 'px';
+        hot.style.left = (rect.left - cache.rect.left + FRAME_PAD - 4) + 'px';
         hot.style.width = (rect.width + 8) + 'px';
-        hot.style.height = (rect.height + 4) + 'px';
+      }
+
+      /** Whole-pixel frame geometry, written only when it actually changes. */
+      function applyFrameSize(frame, top, bottom) {
+        var nextTop = Math.round(top - FRAME_PAD);
+        var nextHeight = Math.round(bottom - top + FRAME_PAD * 2);
+        if (frame.__qaTop !== nextTop) {
+          frame.style.top = nextTop + 'px';
+          frame.__qaTop = nextTop;
+        }
+        if (frame.__qaHeight !== nextHeight) {
+          frame.style.height = nextHeight + 'px';
+          frame.__qaHeight = nextHeight;
+        }
       }
 
       function paintFrames(blocks, t) {
-        var flowRect = flow.getBoundingClientRect();
+        var cache = { rect: null };
         // A turn can be split into several blocks by a row that carries no turn
         // (a local echo, a status line); it still owns exactly one frame.
         var merged = new Map();
@@ -514,10 +568,10 @@ window.__ModuleLoader__.load({
           var top = Infinity;
           var bottom = -Infinity;
           for (var i = 0; i < block.rows.length; i += 1) {
-            var rect = block.rows[i].el.getBoundingClientRect();
-            if (rect.height <= 0 && rect.width <= 0) continue;
-            if (rect.top < top) top = rect.top;
-            if (rect.bottom > bottom) bottom = rect.bottom;
+            var box = boxInFlow(block.rows[i].el, cache);
+            if (box === null) continue;
+            if (box.top < top) top = box.top;
+            if (box.bottom > bottom) bottom = box.bottom;
           }
           if (!Number.isFinite(top) || !Number.isFinite(bottom)) continue;
           var known = merged.get(block.turn);
@@ -530,7 +584,7 @@ window.__ModuleLoader__.load({
         }
         var boxes = [];
         merged.forEach(function (value, turn) {
-          boxes.push({ turn: turn, top: value.top - flowRect.top, bottom: value.bottom - flowRect.top });
+          boxes.push({ turn: turn, top: value.top, bottom: value.bottom });
         });
         boxes.sort(function (left, right) {
           return left.top - right.top;
@@ -549,15 +603,15 @@ window.__ModuleLoader__.load({
           if (!frame) {
             frame = document.createElement('div');
             frame.setAttribute('data-qa-frame', '');
+            frame.style.left = -FRAME_PAD + 'px';
+            frame.style.width = 'calc(100% + ' + FRAME_PAD * 2 + 'px)';
             layer.appendChild(frame);
             frames.set(box.turn, frame);
           }
-          frame.setAttribute('data-qa-tone', box.turn % 2 === 0 ? 'a' : 'b');
-          frame.style.left = -FRAME_PAD + 'px';
-          frame.style.width = 'calc(100% + ' + FRAME_PAD * 2 + 'px)';
-          frame.style.top = box.top - FRAME_PAD + 'px';
-          frame.style.height = box.bottom - box.top + FRAME_PAD * 2 + 'px';
-          positionReveal(frame, box.turn, staticRows.get(box.turn), flowRect, t);
+          var tone = box.turn % 2 === 0 ? 'a' : 'b';
+          if (frame.getAttribute('data-qa-tone') !== tone) frame.setAttribute('data-qa-tone', tone);
+          applyFrameSize(frame, box.top, box.bottom);
+          positionReveal(frame, box.turn, staticRows.get(box.turn), cache, t);
         });
         frames.forEach(function (frame, turn) {
           if (live.has(turn)) return;
@@ -568,9 +622,9 @@ window.__ModuleLoader__.load({
 
       function pass() {
         rafId = 0;
-        timerId = 0;
-        lastPass = Date.now();
         if (flow === null || !flow.isConnected) return;
+        lastPass = Date.now();
+        needsFull = false;
         // A transient zero width (mid-switch, hidden panel) must not tear the
         // decoration down, or the next frame paints the single-column layout.
         var width = flow.clientWidth;
@@ -579,6 +633,7 @@ window.__ModuleLoader__.load({
         if (split) syncRatio();
         foldPass();
         if (!split) {
+          tail = null;
           emitGeometry();
           return;
         }
@@ -601,6 +656,7 @@ window.__ModuleLoader__.load({
               emptySince = 0;
             }
           }
+          tail = null;
           emitGeometry();
           return;
         }
@@ -697,32 +753,83 @@ window.__ModuleLoader__.load({
         });
 
         paintFrames(blocks, t);
+        // Remember the last turn so a streaming answer can follow it every frame.
+        var tailTurn = null;
+        for (var tb = blocks.length - 1; tb >= 0; tb -= 1) {
+          if (blocks[tb].turn !== null) {
+            tailTurn = blocks[tb].turn;
+            break;
+          }
+        }
+        if (tailTurn === null) {
+          tail = null;
+        } else {
+          var tailRows = [];
+          for (var tc = 0; tc < blocks.length; tc += 1) {
+            if (blocks[tc].turn !== tailTurn) continue;
+            for (var tr = 0; tr < blocks[tc].rows.length; tr += 1) {
+              tailRows.push(blocks[tc].rows[tr].el);
+            }
+          }
+          tail = { turn: tailTurn, rows: tailRows };
+        }
         emitGeometry();
       }
 
       function schedule() {
-        if (flow === null || rafId !== 0 || timerId !== 0) return;
-        // Streaming text mutates continuously; a frame only needs a dozen
-        // updates a second, and each pass forces one layout.
-        var wait = 80 - (Date.now() - lastPass);
-        if (wait <= 0) {
-          rafId = window.requestAnimationFrame(pass);
+        if (flow === null || rafId !== 0) return;
+        rafId = window.requestAnimationFrame(tick);
+      }
+
+      function tick() {
+        rafId = 0;
+        if (flow === null || !flow.isConnected) return;
+        // Streaming text only grows the last turn, so its frame follows on every
+        // frame; a full pass (placement, frames, folding) keeps a slower cadence.
+        if (needsFull || tail === null || Date.now() - lastPass >= FULL_PASS_MS) {
+          pass();
           return;
         }
-        timerId = window.setTimeout(function () {
-          timerId = 0;
-          schedule();
-        }, wait);
+        followTail();
+      }
+
+      /** Re-measure only the last turn and move its frame edge to match. */
+      function followTail() {
+        var cache = { rect: null };
+        var top = Infinity;
+        var bottom = -Infinity;
+        for (var i = 0; i < tail.rows.length; i += 1) {
+          var row = tail.rows[i];
+          if (!row.isConnected) {
+            tail = null;
+            return;
+          }
+          var box = boxInFlow(row, cache);
+          if (box === null) continue;
+          if (box.top < top) top = box.top;
+          if (box.bottom > bottom) bottom = box.bottom;
+        }
+        if (!Number.isFinite(top) || !Number.isFinite(bottom)) return;
+        if (bottom - top < 6) return;
+        var frame = frames.get(tail.turn);
+        if (frame === undefined) return;
+        applyFrameSize(frame, top, bottom);
+      }
+
+      /** Geometry or disclosure changed: the next frame needs a full pass. */
+      function invalidate() {
+        needsFull = true;
+        schedule();
       }
 
       function attach(target) {
         flow = target;
         observer = new MutationObserver(function (records) {
-          // Rows mounting or leaving must be placed before the next paint; only
-          // streaming text may wait for the throttle.
+          // Structure and disclosure need a full pass; streaming text does not,
+          // because the tick follows the last turn's frame every frame.
           for (var i = 0; i < records.length; i += 1) {
-            if (records[i].type === 'childList') {
-              lastPass = 0;
+            if (records[i].type !== 'characterData') {
+              needsFull = true;
               break;
             }
           }
@@ -741,9 +848,9 @@ window.__ModuleLoader__.load({
             'aria-expanded',
           ],
         });
-        resizer = new ResizeObserver(schedule);
+        resizer = new ResizeObserver(invalidate);
         resizer.observe(flow);
-        window.addEventListener('resize', schedule);
+        window.addEventListener('resize', invalidate);
         pass();
       }
 
@@ -809,10 +916,6 @@ window.__ModuleLoader__.load({
           window.cancelAnimationFrame(rafId);
           rafId = 0;
         }
-        if (timerId !== 0) {
-          window.clearTimeout(timerId);
-          timerId = 0;
-        }
         if (observer !== null) observer.disconnect();
         if (resizer !== null) resizer.disconnect();
         observer = null;
@@ -821,6 +924,8 @@ window.__ModuleLoader__.load({
         clearAll();
         staticRows = new Map();
         revealedTurns = new Set();
+        tail = null;
+        needsFull = true;
         frames.forEach(function (frame) {
           frame.remove();
         });
@@ -834,7 +939,7 @@ window.__ModuleLoader__.load({
         }
         releaseHost();
         flow = null;
-        window.removeEventListener('resize', schedule);
+        window.removeEventListener('resize', invalidate);
         emitGeometry();
       }
 
