@@ -77,31 +77,35 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------------- styles
 
+    /** The conversation column, flagged either on itself or on its scroll host. */
+    var COL = ':is([data-chat-flow][data-qa-split],[data-qa-split] [data-chat-flow])';
+    var COL_WIDE = ':is([data-chat-flow][data-qa-wide],[data-qa-wide] [data-chat-flow])';
+
     var CSS = [
       // The flow column becomes a two-track grid.
-      '[data-chat-flow][data-qa-wide]{max-width:none!important;width:100%!important;}',
-      '[data-chat-flow][data-qa-split]{display:grid!important;',
+      COL_WIDE + '{max-width:none!important;width:100%!important;}',
+      COL + '{display:grid!important;',
       'grid-template-columns:var(--dsh-qa-ratio,38%) minmax(0,1fr)!important;',
       'column-gap:16px!important;row-gap:0!important;align-items:start!important;}',
-      '[data-chat-flow][data-qa-split]>[data-qa-layer]{position:absolute;inset:0;',
+      COL + '>[data-qa-layer]{position:absolute;inset:0;',
       'pointer-events:none;z-index:0;}',
       // Question track: rows the person wrote. Descendant selectors so a
       // display:contents wrapper with any name still yields grid items; a
       // non-item row ignores the declaration.
-      '[data-chat-flow][data-qa-split] [data-chat-flow-kind="user"],',
-      '[data-chat-flow][data-qa-split] [data-submission-echo]{grid-column:1!important;}',
-      '[data-chat-flow][data-qa-split] [data-chat-turn]:not([data-chat-flow-kind="user"]),',
-      '[data-chat-flow][data-qa-split] [data-pending-steering]',
+      COL + ' [data-chat-flow-kind="user"],',
+      COL + ' [data-submission-echo]{grid-column:1!important;}',
+      COL + ' [data-chat-turn]:not([data-chat-flow-kind="user"]),',
+      COL + ' [data-pending-steering]',
       '{grid-column:2!important;}',
       // Anything under the column that is not a turn row (history control, hints, status).
-      '[data-chat-flow][data-qa-split]>:not([data-qa-layer]):not([data-chat-turn])',
+      COL + '>:not([data-qa-layer]):not([data-chat-turn])',
       '{grid-column:1/-1!important;}',
       // Wide markdown tables break out against the scroll container; keep them
       // inside the answer track instead of over the frame edge.
-      '[data-chat-flow][data-qa-split] [data-chat-flow-kind="assistant-step"]',
+      COL + ' [data-chat-flow-kind="assistant-step"]',
       '{min-width:0;overflow-x:auto;}',
       // Breathing room between turns.
-      '[data-chat-flow][data-qa-split] [data-qa-turn-start]{margin-top:'+TURN_GAP+'px!important;}',
+      COL + ' [data-qa-turn-start]{margin-top:'+TURN_GAP+'px!important;}',
       // One frame per turn, alternating two stable accent tints.
       '[data-qa-frame]{position:absolute;box-sizing:border-box;pointer-events:none;',
       'overflow:hidden;border:1.5px solid var(--dsw-alias-brand-primary);border-radius:14px;}',
@@ -348,9 +352,13 @@ window.__ModuleLoader__.load({
       var rafId = 0;
       var timerId = 0;
       var lastPass = 0;
+      /** When the column first showed content this plugin could not recognize. */
+      var emptySince = 0;
       var placed = new Set();
       var marked = new Set();
       var ourHidden = new Set();
+      /** Scroll host carrying the split flags for the current column. */
+      var hostEl = null;
       /** Static-summary turns and the row that toggles them. */
       var staticRows = new Map();
       /** Turns the reader reopened through that toggle. */
@@ -563,7 +571,10 @@ window.__ModuleLoader__.load({
         timerId = 0;
         lastPass = Date.now();
         if (flow === null || !flow.isConnected) return;
-        var split = store.get().split && flow.clientWidth >= MIN_SPLIT_WIDTH;
+        // A transient zero width (mid-switch, hidden panel) must not tear the
+        // decoration down, or the next frame paints the single-column layout.
+        var width = flow.clientWidth;
+        var split = store.get().split && (width === 0 || width >= MIN_SPLIT_WIDTH);
         syncSplit(split);
         if (split) syncRatio();
         foldPass();
@@ -580,11 +591,20 @@ window.__ModuleLoader__.load({
           }
         }
         if (!hasTurnRow) {
-          // The markup changed shape; keep the product's own single column.
-          syncSplit(false);
+          // History is still loading, or the markup changed shape. Keep the grid
+          // on while the rows may still arrive, and fall back to the product's
+          // single column only after content stays unrecognizable.
+          if (flow.children.length > 1) {
+            if (emptySince === 0) emptySince = Date.now();
+            else if (Date.now() - emptySince > 2000) {
+              syncSplit(false);
+              emptySince = 0;
+            }
+          }
           emitGeometry();
           return;
         }
+        emptySince = 0;
         var blocks = [];
         var current = null;
         for (var i = 0; i < rows.length; i += 1) {
@@ -697,7 +717,17 @@ window.__ModuleLoader__.load({
 
       function attach(target) {
         flow = target;
-        observer = new MutationObserver(schedule);
+        observer = new MutationObserver(function (records) {
+          // Rows mounting or leaving must be placed before the next paint; only
+          // streaming text may wait for the throttle.
+          for (var i = 0; i < records.length; i += 1) {
+            if (records[i].type === 'childList') {
+              lastPass = 0;
+              break;
+            }
+          }
+          schedule();
+        });
         observer.observe(flow, {
           subtree: true,
           childList: true,
@@ -717,34 +747,61 @@ window.__ModuleLoader__.load({
         pass();
       }
 
+      /** Add or clear one empty marker attribute. */
+      function setFlag(el, name, on) {
+        if (el === null) return;
+        if (on) {
+          if (el.getAttribute(name) === null) el.setAttribute(name, '');
+        } else if (el.getAttribute(name) !== null) {
+          el.removeAttribute(name);
+        }
+      }
+
+      /** The stable scrolling host of the current column, when there is one. */
+      function hostOf() {
+        if (hostEl !== null) return hostEl;
+        var host = flow.closest('[data-conversation-scroll]');
+        return host === flow ? null : host;
+      }
+
       /** Add or remove the split-view decoration without restarting the observer. */
       function syncSplit(split) {
-        if (split) {
-          if (flow.getAttribute('data-qa-split') === null) flow.setAttribute('data-qa-split', '');
-          if (store.get().wide) {
-            if (flow.getAttribute('data-qa-wide') === null) flow.setAttribute('data-qa-wide', '');
-          } else if (flow.getAttribute('data-qa-wide') !== null) {
-            flow.removeAttribute('data-qa-wide');
+        var wide = split && store.get().wide;
+        var host = hostOf();
+        if (split && host !== null) hostEl = host;
+        // Flag the scroll host as well: a column recreated by a session switch
+        // then picks up the two-track grid before its first row is painted.
+        setFlag(flow, 'data-qa-split', split);
+        setFlag(flow, 'data-qa-wide', wide);
+        setFlag(host, 'data-qa-split', split);
+        setFlag(host, 'data-qa-wide', wide);
+        if (!split) {
+          setFlag(flow, 'data-qa-dragging', false);
+          if (layer !== null) {
+            frames.forEach(function (frame) {
+              frame.remove();
+            });
+            frames.clear();
+            layer.remove();
+            layer = null;
           }
-          if (layer === null) {
-            layer = document.createElement('div');
-            layer.setAttribute('data-qa-layer', '');
-            flow.appendChild(layer);
-          }
+          hostEl = null;
+          clearAll();
           return;
         }
-        if (layer !== null) {
-          frames.forEach(function (frame) {
-            frame.remove();
-          });
-          frames.clear();
-          layer.remove();
-          layer = null;
+        if (layer === null) {
+          layer = document.createElement('div');
+          layer.setAttribute('data-qa-layer', '');
+          flow.appendChild(layer);
         }
-        if (flow.getAttribute('data-qa-split') !== null) flow.removeAttribute('data-qa-split');
-        if (flow.getAttribute('data-qa-wide') !== null) flow.removeAttribute('data-qa-wide');
-        if (flow.getAttribute('data-qa-dragging') !== null) flow.removeAttribute('data-qa-dragging');
-        clearAll();
+      }
+
+      /** Drop the flag this plugin left on the scroll host. */
+      function releaseHost() {
+        if (hostEl === null) return;
+        setFlag(hostEl, 'data-qa-split', false);
+        setFlag(hostEl, 'data-qa-wide', false);
+        hostEl = null;
       }
 
       function detach() {
@@ -775,16 +832,16 @@ window.__ModuleLoader__.load({
           flow.removeAttribute('data-qa-wide');
           flow.removeAttribute('data-qa-dragging');
         }
+        releaseHost();
         flow = null;
         window.removeEventListener('resize', schedule);
         emitGeometry();
       }
 
       function locate() {
+        // Attach as soon as a column exists, even before its history renders:
+        // the grid can then be in place before the first row is painted.
         var next = findFlow();
-        // Without a turn row the markers this plugin relies on are gone; leaving
-        // the column untouched is the safe single-column fallback.
-        if (next !== null && next.querySelector('[data-chat-turn]') === null) next = null;
         if (next === flow) {
           emitGeometry();
           return;
@@ -802,7 +859,7 @@ window.__ModuleLoader__.load({
         documentObserver = new MutationObserver(function () {
           if (flow !== null && flow.isConnected) return;
           var now = Date.now();
-          if (now - lastLocate < 250) return;
+          if (now - lastLocate < 40) return;
           lastLocate = now;
           locate();
         });

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-qa-split",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "Reads each conversation turn as a question column beside an answer column, with a draggable divider, a framed card per turn, and an optional fold for older answers.",
