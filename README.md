@@ -1,5 +1,26 @@
 # 问答双栏 / Q&A split view
 
+## 安装 / Install
+
+这个仓库本身就是插件包（`package.json` 在根目录），无需构建。
+
+1. DSH → **插件** → 添加插件，来源选 **GitHub 地址** 并填入本仓库地址；或选 **压缩包** 选择 `npm pack` 产出的 `.tgz`；或选 **本地目录** 指向本目录。
+2. 安装完成后启用「问答双栏」。
+3. 刷新页面；左侧栏底部出现「问答双栏」按钮。
+
+This repository is the plugin package itself (`package.json` at the root); no build step.
+Install it from **Plugins → Add plugin** by GitHub address, by a `.tgz` tarball, or by
+local directory, enable it, then reload the page.
+
+Tested against DSH 0.2.2-rc.5. The plugin rides on the transcript's internal
+`data-chat-*` markers, so a later release may need an update; when the markers
+change it falls back to the product's single-column transcript instead of
+breaking it.
+
+## 许可 / License
+
+MIT — see [LICENSE](LICENSE).
+
 DSH draws a conversation as one column: your prompt, then the reasoning, tool rows and final answer of that turn stacked underneath it. This plugin regroups the same column into two tracks so a turn reads as a question beside its answer.
 
 - **两栏 / two columns.** Rows you authored (your prompt, and any steering message) stay in the left track; every other row of the turn — process summary, tool calls, the final answer — goes into the right track. A turn is laid out once, and the question spans the whole card, so a tall prompt never leaves a blank block under the first answer row.
