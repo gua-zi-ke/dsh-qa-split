@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Q&A split view",
+    "description": "Shows every turn as a question column beside its answer column, framed in an accent border, with a draggable divider and an optional fold for older answers. Toggle it with the Q&A split button beside Settings at the sidebar foot. The three switches — split view, fold older answers, fill the window width — live on this bundle's own page in Plugins, above the component list. Turning it off restores the single-column transcript and shows the answers it folded."
+  }
+}

@@ -1,0 +1,3 @@
+- insert:
+    - id: qa-split
+      name: '@local/dsh-qa-split'

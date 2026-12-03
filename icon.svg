@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="Q&A split view">
+  <rect x="4" y="7" width="28" height="22" rx="6" fill="none" stroke="#2f6fe0" stroke-width="2.4"/>
+  <path d="M18 7v22" stroke="#2f6fe0" stroke-width="2.4"/>
+  <path d="M8 12.5h6M8 16.5h6M8 20.5h4" stroke="#2f6fe0" stroke-width="1.8" stroke-linecap="round" opacity="0.5"/>
+  <path d="M22 12.5h6M22 16.5h6M22 20.5h6M22 24.5h4" stroke="#2f6fe0" stroke-width="1.8" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,38 @@
+{
+  "name": "@local/dsh-qa-split",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Reads each conversation turn as a question column beside an answer column, with a draggable divider, a framed card per turn, and an optional fold for older answers.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "README.md",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "conversation",
+    "web-ui"
+  ]
+}
